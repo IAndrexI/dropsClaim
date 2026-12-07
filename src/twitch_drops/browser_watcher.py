@@ -371,6 +371,14 @@ _PLAYER_MAINTAIN_JS = r"""
     const iframes = Array.from(document.querySelectorAll("iframe"));
     if (iframes.length) res.iframeCount = iframes.length;
   }
+  try {
+    const reloadBtn = document.querySelector('button[data-a-target="player-overlay-click-to-reload"]');
+    const errText = (document.querySelector('.content-overlay-gate, [data-a-target="player-overlay-content-gate"]')?.innerText || "").toLowerCase();
+    if (reloadBtn || /error\s*#(2000|3000|4000)|network error/.test(errText)) {
+      res.playerError = true;
+      if (reloadBtn) clickEl(reloadBtn);
+    }
+  } catch (e) {}
   return res;
 })()
 """
@@ -420,8 +428,10 @@ class HeadlessBrowserWatcher:
         self.captured_integrity_time: float = 0.0
         self.captured_client_session_id: str = ""
         self.captured_device_id: str = ""
+        self.captured_client_version: str = ""
         self.last_gql_rate_limited_time: float = 0.0
         self._last_integrity_disk_save: float = 0.0
+        self._last_reload_time: float = 0.0
 
     def is_available(self) -> bool:
         self.chromium_bin = find_chromium_binary()
@@ -512,6 +522,9 @@ class HeadlessBrowserWatcher:
                     dev_hdr = hdrs_low.get("x-device-id", "")
                     if dev_hdr:
                         self.captured_device_id = dev_hdr
+                    ver_hdr = hdrs_low.get("client-version", "")
+                    if ver_hdr:
+                        self.captured_client_version = ver_hdr
                     integ_hdr = hdrs_low.get("client-integrity", "")
                     if integ_hdr:
                         now = time.time()
@@ -565,7 +578,6 @@ class HeadlessBrowserWatcher:
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
-            "--disable-audio-output",
             "--mute-audio",
             "--autoplay-policy=no-user-gesture-required",
             "--disable-blink-features=AutomationControlled",
@@ -640,6 +652,39 @@ class HeadlessBrowserWatcher:
             self.cdp = _CDPWebSocket(ws_url, timeout=8.0, on_event=self._on_cdp_event)
             self.cdp.call("Network.enable")
             self.cdp.call("Page.enable")
+            try:
+                ua_str = self.user_agent or get_platform_user_agent()
+                plat = "Linux x86_64"
+                meta_plat = "Linux"
+                if "Win" in ua_str:
+                    plat, meta_plat = "Win32", "Windows"
+                elif "Mac" in ua_str:
+                    plat, meta_plat = "MacIntel", "macOS"
+                elif "aarch64" in ua_str:
+                    plat, meta_plat = "Linux aarch64", "Linux"
+                self.cdp.call(
+                    "Emulation.setUserAgentOverride",
+                    {
+                        "userAgent": ua_str,
+                        "acceptLanguage": "en-US,en;q=0.9",
+                        "platform": plat,
+                        "userAgentMetadata": {
+                            "brands": [
+                                {"brand": "Not_A Brand", "version": "8"},
+                                {"brand": "Chromium", "version": "133"},
+                                {"brand": "Google Chrome", "version": "133"},
+                            ],
+                            "fullVersion": "133.0.0.0",
+                            "platform": meta_plat,
+                            "platformVersion": "6.0.0",
+                            "architecture": "x86" if "aarch64" not in ua_str else "arm",
+                            "model": "",
+                            "mobile": False,
+                        },
+                    },
+                )
+            except Exception:
+                pass
             try:
                 self.cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
             except Exception:
@@ -751,6 +796,24 @@ class HeadlessBrowserWatcher:
               if (window.navigator) {{
                 try {{ delete Object.getPrototypeOf(navigator).webdriver; }} catch (e) {{}}
               }}
+              window.chrome = window.chrome || {{ runtime: {{}}, app: {{ isInstalled: false }} }};
+              try {{
+                Object.defineProperty(navigator, 'languages', {{ get: () => ['en-US', 'en'], configurable: true }});
+                if (!navigator.hardwareConcurrency) {{
+                  Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => 4, configurable: true }});
+                }}
+                if (!navigator.plugins || navigator.plugins.length === 0) {{
+                  Object.defineProperty(navigator, 'plugins', {{ get: () => [{{ name: 'PDF Viewer' }}, {{ name: 'Chrome PDF Viewer' }}], configurable: true }});
+                }}
+                if (navigator.permissions && navigator.permissions.query) {{
+                  const origQuery = navigator.permissions.query.bind(navigator.permissions);
+                  navigator.permissions.query = (p) => (p && p.name === 'notifications')
+                    ? Promise.resolve({{ state: 'prompt', onchange: null }})
+                    : origQuery(p);
+                }}
+                if (!window.outerWidth) window.outerWidth = 1280;
+                if (!window.outerHeight) window.outerHeight = 720;
+              }} catch (e) {{}}
               Object.defineProperty(Document.prototype, 'visibilityState', {{ get: () => 'visible', configurable: true }});
               Object.defineProperty(Document.prototype, 'hidden', {{ get: () => false, configurable: true }});
               Object.defineProperty(document, 'visibilityState', {{ get: () => 'visible', configurable: true }});
@@ -994,6 +1057,13 @@ class HeadlessBrowserWatcher:
                 self.consecutive_stalled_ticks = 0
 
             stalled = bool(self.consecutive_stalled_ticks >= 2)
+            if (stalled or val.get("videoError") or val.get("playerError")) and (now - self._last_reload_time) >= 180.0:
+                try:
+                    self.cdp.call("Page.reload", {"ignoreCache": False}, timeout=12.0)
+                    self._last_reload_time = now
+                    self.consecutive_stalled_ticks = 0
+                except Exception:
+                    pass
 
             state = {
                 "available": True,
@@ -1083,6 +1153,8 @@ class HeadlessBrowserWatcher:
         sess_json = json.dumps(str(sess or ""))
         dev_id = self.captured_device_id or getattr(self, "_last_device_id", "")
         dev_json = json.dumps(str(dev_id or ""))
+        ver_str = getattr(self, "captured_client_version", "")
+        ver_json = json.dumps(str(ver_str or ""))
 
         js_code = f"""
         (async () => {{
@@ -1094,6 +1166,7 @@ class HeadlessBrowserWatcher:
                 const passedTok = {tok_json};
                 const passedSess = {sess_json};
                 const passedDevId = {dev_json};
+                const passedVer = {ver_json};
                 const integrityTok = {integrity_json};
                 const cookieTok = (document.cookie.match(/(?:^|;\\s*)auth-token=([^;]+)/) || [])[1] || "";
                 const storageTok = localStorage.getItem("auth-token") || "";
@@ -1125,6 +1198,9 @@ class HeadlessBrowserWatcher:
                 }}
                 if (integrityTok) {{
                     hdrs['Client-Integrity'] = integrityTok;
+                }}
+                if (passedVer) {{
+                    hdrs['Client-Version'] = passedVer;
                 }}
                 const resp = await fetch('https://gql.twitch.tv/gql', {{
                     method: 'POST',
@@ -1198,6 +1274,8 @@ class HeadlessBrowserWatcher:
         self.captured_integrity_token = ""
         self.captured_integrity_time = 0.0
         self.captured_client_session_id = ""
+        self.captured_client_version = ""
         self.last_gql_rate_limited_time = 0.0
         self._last_integrity_disk_save = 0.0
+        self._last_reload_time = 0.0
         self.last_state = {"available": self.is_available(), "running": False}

@@ -26,7 +26,7 @@ APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, APP_DIR)
 
 from src.free_games.preview_promotions import fetch_epic_freebies
-from src.free_games.sync_claimed import collect_claimed_records
+from src.free_games.sync_claimed import collect_claimed_records, sync_from_sources
 from src.free_games.auto_claimer import (
     load_store_claimer_status,
     save_store_claimer_status,
@@ -1323,11 +1323,18 @@ def build_status_payload(force_refresh: bool = False):
             cached_username = None
             cached_user_id = None
 
+            inv_cache_path = os.path.join(APP_DIR, "data", "twitch_inventory_cache.json")
+            inv_cache_mtime = os.path.getmtime(inv_cache_path) if os.path.exists(inv_cache_path) else 0.0
+
             if use_cache:
                 with _TWITCH_OVERVIEW_LOCK:
                     c_tok = _TWITCH_OVERVIEW_CACHE.get("token") or ""
                     c_ov = _TWITCH_OVERVIEW_CACHE.get("overview")
                     c_ts = float(_TWITCH_OVERVIEW_CACHE.get("ts") or 0.0)
+                    c_mtime = float(_TWITCH_OVERVIEW_CACHE.get("inv_cache_mtime") or 0.0)
+                    if inv_cache_mtime > c_mtime:
+                        _TWITCH_OVERVIEW_CACHE["ts"] = 0.0
+                        c_ts = 0.0
                     c_force_ts = float(_TWITCH_OVERVIEW_CACHE.get("last_force_ts") or 0.0)
                     if c_tok == twitch_token and c_ov is not None:
                         if force_refresh and (now - c_force_ts) < 15.0:
@@ -1390,6 +1397,7 @@ def build_status_payload(force_refresh: bool = False):
                             _TWITCH_OVERVIEW_CACHE["username"] = client.user_login
                             _TWITCH_OVERVIEW_CACHE["user_id"] = client.user_id
                             _TWITCH_OVERVIEW_CACHE["overview"] = copy.deepcopy(overview)
+                            _TWITCH_OVERVIEW_CACHE["inv_cache_mtime"] = inv_cache_mtime
                             if force_refresh:
                                 _TWITCH_OVERVIEW_CACHE["last_force_ts"] = now_done
                 else:
@@ -2190,7 +2198,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 except Exception as e:
                     message = f"Error claiming drops: {e}"
 
-            if claimed > 0:
+            if claimed > 0 or (is_miner_daemon_alive() and find_chromium_binary()):
                 with _TWITCH_OVERVIEW_LOCK:
                     _TWITCH_OVERVIEW_CACHE["ts"] = 0.0
 
@@ -2460,6 +2468,21 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 "success": True,
                 "store": norm_store,
                 "message": trig_res.get("message") or f"2FA code saved for {norm_store.upper()}.",
+            }).encode("utf-8"))
+            return
+
+        elif self.path == "/api/claims/sync":
+            updated_records = sync_from_sources(base_dir=APP_DIR)
+            with _TWITCH_OVERVIEW_LOCK:
+                _TWITCH_OVERVIEW_CACHE["ts"] = 0.0
+            log_event("API_ACTION", "claims_sync", {"epic": len(updated_records.get("epic", [])), "amazon": len(updated_records.get("amazon", [])), "gog": len(updated_records.get("gog", []))})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "success": True,
+                "stores": updated_records,
+                "message": "Claims list synchronized!",
             }).encode("utf-8"))
             return
 

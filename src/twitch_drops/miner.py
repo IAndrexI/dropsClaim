@@ -172,9 +172,9 @@ class DropsMiner:
         self.stalled_campaigns: Dict[str, float] = {}
         self.stalled_campaign_cooldown_secs: float = 1800.0
         try:
-            env_cycle_mins = int(os.environ.get("TWITCH_STREAM_CYCLE_MINS", "60"))
+            env_cycle_mins = int(os.environ.get("TWITCH_STREAM_CYCLE_MINS", "120"))
         except Exception:
-            env_cycle_mins = 60
+            env_cycle_mins = 120
         self.stream_cycle_minutes: int = max(5, min(180, env_cycle_mins))
         try:
             env_check_mins = int(os.environ.get("TWITCH_PROGRESS_CHECK_MINS", "8"))
@@ -234,6 +234,54 @@ class DropsMiner:
             except TypeError:
                 return self.client.get_drop_current_session(channel_id, channel_login)
         return self.client.get_drop_current_session(channel_id, channel_login)
+
+    def _record_claimed_drop_to_inventory(
+        self,
+        drop_name: str,
+        game_name: str,
+        image_url: str = "",
+    ) -> None:
+        """Immediately record a newly claimed drop into data/twitch_inventory.json."""
+        if "unittest" in sys.modules and DATA_DIR == _DEFAULT_DATA_DIR:
+            return
+        d_name = str(drop_name or "").strip()
+        g_name = str(game_name or "Unknown").strip() or "Unknown"
+        if not d_name:
+            return
+        inv_file = os.path.join(DATA_DIR, "twitch_inventory.json")
+        existing: List[Dict[str, Any]] = []
+        if os.path.exists(inv_file):
+            try:
+                with open(inv_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and isinstance(loaded.get("claimed_drops"), list):
+                    existing = [x for x in loaded["claimed_drops"] if isinstance(x, dict)]
+            except Exception:
+                existing = []
+
+        seen = {
+            (str(x.get("game_name") or "").lower().strip(), str(x.get("name") or "").lower().strip())
+            for x in existing
+        }
+        key = (g_name.lower(), d_name.lower())
+        if key not in seen:
+            existing.insert(
+                0,
+                {
+                    "name": d_name,
+                    "game_name": g_name,
+                    "image_url": str(image_url or ""),
+                    "last_awarded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+            )
+            try:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                tmp_path = f"{inv_file}.tmp.{os.getpid()}"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump({"claimed_drops": existing}, f, indent=2)
+                os.replace(tmp_path, inv_file)
+            except Exception as err:
+                logger.debug("Could not update twitch_inventory.json: %s", err)
 
     def _persist_inventory_cache(self, session_ctx: Optional[Dict[str, Any]] = None) -> None:
         """Persist non-empty inventory/session context to shared disk cache for dashboard reads."""
@@ -549,12 +597,18 @@ class DropsMiner:
                         if isinstance(camps, dict):
                             camps = [camps]
                         for camp in camps:
+                            c_game = extract_game_name(camp, "Unknown")
                             for d in (camp.get("timeBasedDrops") or []):
                                 s_data = d.get("self") or {}
                                 inst_id = str(s_data.get("dropInstanceID") or s_data.get("dropInstanceId") or "")
                                 d_id = str(d.get("id") or "")
                                 if drop_id in (inst_id, d_id) or (inst_id and drop_id in inst_id):
                                     s_data["isClaimed"] = True
+                                    self._record_claimed_drop_to_inventory(
+                                        d.get("name", "Drop Reward"),
+                                        c_game,
+                                        d.get("image_url", ""),
+                                    )
             except Exception as err:
                 logger.warning("[MINER] External claim request failed for %s: %s", drop_id, err)
         else:
@@ -748,6 +802,11 @@ class DropsMiner:
                             self_data["isClaimed"] = True
                             self.failed_claim_counts.pop(drop_id, None)
                             self.claim_backoff.pop(drop_id, None)
+                            self._record_claimed_drop_to_inventory(
+                                drop_name,
+                                game_name,
+                                drop.get("image_url", ""),
+                            )
                             self._persist_inventory_cache(session_ctx=session_ctx)
                             self.notify(f"Successfully claimed **{drop_name}** for **{game_name}**!")
                         else:
@@ -1821,7 +1880,10 @@ class DropsMiner:
                             channel["channel_login"],
                         )
                     else:
-                        self._stop_watchers()
+                        try:
+                            self.pubsub_watcher.stop()
+                        except Exception:
+                            pass
                         if is_preferred:
                             logger.warning(
                                 "[MINER] User-selected channel %s (@%s) produced no drop progress after %dm. Clearing preferred channel and switching to another drops channel.",
@@ -1831,7 +1893,12 @@ class DropsMiner:
                                 cfg = load_mining_config()
                                 if cfg.get("preferred_channel"):
                                     cfg["preferred_channel"] = ""
-                                    save_mining_config(cfg)
+                                    cfg["updated_at"] = time.time()
+                                    os.makedirs(DATA_DIR, exist_ok=True)
+                                    tmp_cfg = f"{CONFIG_FILE}.tmp.{os.getpid()}"
+                                    with open(tmp_cfg, "w", encoding="utf-8") as cf:
+                                        json.dump(cfg, cf, indent=2)
+                                    os.replace(tmp_cfg, CONFIG_FILE)
                             except Exception:
                                 pass
                         log_event(
@@ -1961,8 +2028,11 @@ class DropsMiner:
             else:
                 logger.warning("[MINER] Heartbeat returned non-204, verifying stream status...")
 
-        # Completed full 1-hour (60-minute) cycle on this streamer: rotate to another drops-enabled channel!
-        self._stop_watchers()
+        # Completed full watch cycle on this streamer: rotate to another drops-enabled channel (keeping browser alive)!
+        try:
+            self.pubsub_watcher.stop()
+        except Exception:
+            pass
         log_event("MINER_LOOP", "cycle_rotation", {"channel": channel["channel_login"], "game": game_name, "minutes": self.stream_cycle_minutes})
         logger.info(
             "[MINER] Completed 1-hour watch cycle (%d/%d minutes) on %s (@%s) for '%s'. Rotating to next channel to keep drops active and fresh...",

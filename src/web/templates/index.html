@@ -722,6 +722,7 @@
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
             <button class="btn btn-sm btn-success" id="btn-master-toggle" onclick="toggleMasterMiner()">Turn ON</button>
             <button class="btn btn-sm btn-primary" onclick="claimDropsNow()">Claim Ready Drops</button>
+            <button class="btn btn-sm" id="btn-sync-claims" onclick="syncClaimsList()">Sync Claims</button>
             <button class="btn btn-sm" id="btn-refresh-campaigns" onclick="refreshLiveCampaigns()">Refresh Campaigns</button>
           </div>
         </div>
@@ -783,7 +784,7 @@
           <button class="filter-btn" data-filter="in_progress" onclick="setDropsFilter('in_progress', event)">In Progress</button>
           <button class="filter-btn" data-filter="ready" onclick="setDropsFilter('ready', event)">Ready</button>
           <button class="filter-btn" data-filter="available" onclick="setDropsFilter('available', event)">Available</button>
-          <button class="filter-btn" data-filter="claimed" onclick="setDropsFilter('claimed', event)">Claimed</button>
+          <button class="filter-btn" id="filter-btn-claimed" data-filter="claimed" onclick="setDropsFilter('claimed', event)">Claimed</button>
         </div>
         <div class="toolbar-right">
           <input type="text" id="drops-search" class="search-input" placeholder="Search game or campaign..." oninput="onDropsSearchInput()">
@@ -796,6 +797,14 @@
       </div>
 
       <div id="drops-grid" class="drops-view-grid"></div>
+
+      <div id="claimed-drops-section" class="account-section" style="margin-top: 18px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <h3 style="margin-bottom: 0;">Claimed Drops History <span id="claimed-history-count" class="badge badge-claimed">0</span></h3>
+          <button class="btn btn-sm" id="btn-toggle-claimed-history" onclick="toggleClaimedHistory()">Show Claimed History</button>
+        </div>
+        <div id="claimed-drops-list" style="display: none; margin-top: 12px;"></div>
+      </div>
     </section>
 
     <!-- TAB 2: EPIC GAMES -->
@@ -1186,12 +1195,14 @@
         gridEl.classList.add(`drops-view-${mode}`);
       }
       if (currentData) renderDropsGrid(currentData.twitch || {});
+      if (currentData) renderClaimedDropsList(currentData.twitch || {});
     }
 
     function toggleCampaignDrops(campId) {
       if (expandedCampaignIds.has(campId)) expandedCampaignIds.delete(campId);
       else expandedCampaignIds.add(campId);
       if (currentData) renderDropsGrid(currentData.twitch || {});
+      if (currentData) renderClaimedDropsList(currentData.twitch || {});
     }
 
     function switchTab(name, evt) {
@@ -1212,6 +1223,7 @@
       });
       if (evt && evt.currentTarget) evt.currentTarget.classList.add("active");
       if (currentData) renderDropsGrid(currentData.twitch || {});
+      if (currentData) renderClaimedDropsList(currentData.twitch || {});
     }
 
     function setDropsFilterByName(filterName) {
@@ -1224,6 +1236,7 @@
 
     function onDropsSearchInput() {
       if (currentData) renderDropsGrid(currentData.twitch || {});
+      if (currentData) renderClaimedDropsList(currentData.twitch || {});
     }
 
     async function fetchData(silent = false, force = false) {
@@ -1288,6 +1301,7 @@
       renderMinerBanner(twitch);
       renderQueueChips(twitch);
       renderDropsGrid(twitch);
+      renderClaimedDropsList(twitch);
       renderEpicGrid(epic, storeClaimer);
       renderStoresGrid(amazon, gog, storeClaimer);
     }
@@ -1568,6 +1582,78 @@
           </div>
         `;
       }).join("");
+    }
+
+    let claimedHistoryExpanded = false;
+
+    function toggleClaimedHistory() {
+      claimedHistoryExpanded = !claimedHistoryExpanded;
+      if (currentData) renderClaimedDropsList(currentData.twitch || {});
+    }
+
+    function renderClaimedDropsList(twitch) {
+      const items = twitch.collected_items || [];
+      const total = twitch.claimed_history_count ?? items.length;
+      const filterBtn = document.getElementById("filter-btn-claimed");
+      if (filterBtn) filterBtn.innerText = total > 0 ? `Claimed (${total})` : "Claimed";
+      const badge = document.getElementById("claimed-history-count");
+      if (badge) badge.innerText = String(total);
+
+      const listEl = document.getElementById("claimed-drops-list");
+      const toggleBtn = document.getElementById("btn-toggle-claimed-history");
+      const showList = claimedHistoryExpanded || currentDropsFilter === "claimed";
+      if (toggleBtn) toggleBtn.innerText = showList ? "Hide Claimed History" : `Show Claimed History (${total})`;
+      if (!listEl) return;
+      listEl.style.display = showList ? "block" : "none";
+      if (!showList) return;
+
+      const search = (document.getElementById("drops-search")?.value || "").trim().toLowerCase();
+      const filtered = items.filter(it => {
+        if (!search) return true;
+        return `${it.game_name || ""} ${it.name || ""}`.toLowerCase().includes(search);
+      });
+
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="empty-state">No claimed drops recorded yet.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = `<div class="drops-list-box">${filtered.slice(0, 120).map(item => {
+        const thumbUrl = item.image_url || "https://static-cdn.jtvnw.net/custom-reward-images/default-4.png";
+        const dt = item.awarded_at ? new Date(item.awarded_at).toLocaleDateString() : "";
+        const cntBadge = (item.count && item.count > 1) ? `<span class="badge">x${item.count}</span>` : "";
+        return `
+          <div class="drop-row">
+            <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+              <img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.name)}" class="drop-thumb" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src='https://static-cdn.jtvnw.net/custom-reward-images/default-4.png';">
+              <div style="min-width: 0;">
+                <div style="font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(item.name)}</div>
+                <div style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(item.game_name || "Twitch")}</div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+              ${cntBadge}
+              ${dt ? `<span style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(dt)}</span>` : ""}
+              <span class="badge badge-claimed">Claimed</span>
+            </div>
+          </div>
+        `;
+      }).join("")}</div>`;
+    }
+
+    async function syncClaimsList() {
+      const btn = document.getElementById("btn-sync-claims");
+      if (btn) { btn.disabled = true; btn.innerText = "Syncing..."; }
+      try {
+        const res = await fetch("/api/claims/sync", { method: "POST" });
+        const d = await res.json();
+        showToast(d.message || "Claims synchronized!");
+        await fetchData(false, true);
+      } catch (err) {
+        showToast("Sync failed: " + err.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.innerText = "Sync Claims"; }
+      }
     }
 
     function _storeStatusBadge(claimerStatus, hasSession) {

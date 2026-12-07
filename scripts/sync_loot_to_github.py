@@ -23,6 +23,11 @@ TARGET_MD = os.path.join(BASE_DIR, "CLAIMED_LOOT.md")
 
 
 def load_claimed_stores() -> Dict[str, List[str]]:
+    try:
+        from src.free_games.sync_claimed import collect_claimed_records
+        return collect_claimed_records(base_dir=BASE_DIR)
+    except Exception:
+        pass
     if not os.path.exists(CLAIMED_FILE):
         return {"epic": [], "amazon": [], "gog": []}
     try:
@@ -38,21 +43,50 @@ def load_claimed_stores() -> Dict[str, List[str]]:
 
 
 def load_claimed_drops() -> List[Dict[str, str]]:
-    if not os.path.exists(INVENTORY_FILE):
-        return []
-    try:
-        with open(INVENTORY_FILE, "r", encoding="utf-8") as f:
-            inv = json.load(f)
-        drops = []
-        for d in inv.get("claimed_drops", []):
-            drops.append({
-                "game": d.get("game_name", "Unknown"),
-                "name": d.get("name", "Unknown Drop"),
-                "date": d.get("last_awarded_at", ""),
-            })
-        return drops
-    except Exception:
-        return []
+    drops: List[Dict[str, str]] = []
+    seen = set()
+
+    def _add_drop(game: str, name: str, date: str) -> None:
+        g = str(game or "Unknown").strip() or "Unknown"
+        n = str(name or "").strip()
+        if not n:
+            return
+        k = (g.lower(), n.lower())
+        if k not in seen:
+            seen.add(k)
+            drops.append({"game": g, "name": n, "date": str(date or "")})
+
+    if os.path.exists(INVENTORY_FILE):
+        try:
+            with open(INVENTORY_FILE, "r", encoding="utf-8") as f:
+                inv = json.load(f)
+            for d in inv.get("claimed_drops", []):
+                _add_drop(d.get("game_name", "Unknown"), d.get("name", ""), d.get("last_awarded_at", ""))
+        except Exception:
+            pass
+
+    cache_file = os.path.join(DATA_DIR, "twitch_inventory_cache.json")
+    if os.path.exists(cache_file):
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                bundle = json.load(f)
+            inv_obj = bundle.get("inventory") if isinstance(bundle, dict) else {}
+            if isinstance(inv_obj, dict):
+                for ged in inv_obj.get("gameEventDrops") or []:
+                    if isinstance(ged, dict):
+                        g_name = ((ged.get("game") or {}).get("displayName") or (ged.get("game") or {}).get("name") or "Unknown")
+                        _add_drop(g_name, ged.get("name", ""), ged.get("lastAwardedAt", ""))
+                for camp in (inv_obj.get("dropCampaignsInProgress") or []):
+                    if not isinstance(camp, dict):
+                        continue
+                    c_game = ((camp.get("game") or {}).get("displayName") or (camp.get("game") or {}).get("name") or "Unknown")
+                    for d in (camp.get("timeBasedDrops") or []):
+                        if isinstance(d, dict) and (d.get("self") or {}).get("isClaimed"):
+                            _add_drop(c_game, d.get("name", ""), d.get("endAt", ""))
+        except Exception:
+            pass
+
+    return drops
 
 
 def generate_markdown() -> str:

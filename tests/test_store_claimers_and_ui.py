@@ -223,8 +223,13 @@ class TestStoreClaimersAndUI(unittest.TestCase):
             "getGameCoverFallback",
             "drop-thumb",
             "d.image_url",
-            'referrerpolicy="no-referrer"',
+            "referrerpolicy=\"no-referrer\"",
             "_calcCampaignProgress",
+            "claimed-drops-section",
+            "renderClaimedDropsList",
+            "syncClaimsList",
+            "btn-sync-claims",
+            "/api/claims/sync",
         ):
             self.assertIn(marker, index_html)
 
@@ -233,6 +238,110 @@ class TestStoreClaimersAndUI(unittest.TestCase):
         for html in (index_html, login_html):
             for cdn in ("googleapis.com", "cdnjs.cloudflare.com", "unpkg.com", "jsdelivr.net"):
                 self.assertNotIn(cdn, html)
+
+    def test_browser_watcher_stealth_client_version_and_reload(self):
+        from src.twitch_drops import browser_watcher as bw_mod
+
+        with open(bw_mod.__file__, "r", encoding="utf-8") as f:
+            bw_src = f.read()
+        self.assertNotIn("--disable-audio-output", bw_src)
+        self.assertIn("Emulation.setUserAgentOverride", bw_src)
+        self.assertNotIn("HeadlessChrome", bw_src)
+
+        watcher = bw_mod.HeadlessBrowserWatcher()
+        watcher._on_cdp_event(
+            "Network.requestWillBeSent",
+            {
+                "request": {
+                    "url": "https://gql.twitch.tv/gql",
+                    "headers": {
+                        "Client-Version": "abc-123-ver",
+                        "Client-Integrity": "integ-xyz",
+                        "Client-Session-Id": "sess-1",
+                        "X-Device-Id": "dev-1",
+                    },
+                }
+            },
+        )
+        self.assertEqual(watcher.captured_client_version, "abc-123-ver")
+
+        class _FakeCDP:
+            def __init__(self):
+                self.calls = []
+            def drain_events(self):
+                pass
+            def call(self, method, params=None, timeout=8.0):
+                self.calls.append((method, params))
+                if method == "Runtime.evaluate":
+                    return {"result": {"value": {"data": {"ok": True}}}}
+                return {}
+
+        watcher.chromium_bin = "/usr/bin/chromium"
+        watcher.proc = type("P", (), {"poll": lambda self: None, "pid": 1234})()
+        watcher.cdp = _FakeCDP()
+        with patch.object(watcher, "is_available", return_value=True):
+            res = watcher.execute_gql_in_browser("TestOp", "hash123", {})
+        self.assertEqual(res, {"data": {"ok": True}})
+        eval_expr = watcher.cdp.calls[0][1]["expression"]
+        self.assertIn("abc-123-ver", eval_expr)
+        self.assertIn("Client-Version", eval_expr)
+
+        # Stalled video triggers Page.reload (throttled to 180s)
+        watcher.consecutive_stalled_ticks = 1
+        watcher.last_video_current_time = 10.0
+        watcher.cdp.calls.clear()
+        watcher.cdp.call = lambda m, p=None, timeout=8.0: (
+            watcher.cdp.calls.append((m, p)) or (
+                {"result": {"value": {"href": "https://www.twitch.tv/test", "videoFound": True, "paused": False, "currentTime": 10.0}}}
+                if m == "Runtime.evaluate" else {}
+            )
+        )
+        with patch.object(watcher, "is_available", return_value=True):
+            watcher.tick("test", force=True)
+        self.assertTrue(any(m == "Page.reload" for m, _ in watcher.cdp.calls))
+
+    def test_miner_record_claimed_drop_and_claims_sync_endpoint(self):
+        from src.twitch_drops import miner as miner_mod
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_data_dir = miner_mod.DATA_DIR
+            miner_mod.DATA_DIR = os.path.join(tmpdir, "data")
+            try:
+                dm = miner_mod.DropsMiner("dummy_tok")
+                dm._record_claimed_drop_to_inventory("Rust Jacket", "Rust", "https://static-cdn.jtvnw.net/x.png")
+                dm._record_claimed_drop_to_inventory("Rust Jacket", "Rust", "https://static-cdn.jtvnw.net/x.png")
+                inv_file = os.path.join(miner_mod.DATA_DIR, "twitch_inventory.json")
+                with open(inv_file, "r", encoding="utf-8") as f:
+                    inv = json.load(f)
+                self.assertEqual(len(inv["claimed_drops"]), 1)
+                self.assertEqual(inv["claimed_drops"][0]["name"], "Rust Jacket")
+            finally:
+                miner_mod.DATA_DIR = orig_data_dir
+
+        orig_sessions = dict(web_server.ACTIVE_SESSIONS)
+        web_server.ACTIVE_SESSIONS["sync_tok"] = time.time() + 3600
+        httpd = HTTPServer(("127.0.0.1", 0), web_server.DashboardHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            web_server._TWITCH_OVERVIEW_CACHE["ts"] = 9999999999.0
+            with patch("src.web.server.sync_from_sources", return_value={"epic": ["Control"], "amazon": [], "gog": []}):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/claims/sync",
+                    data=b"{}",
+                    headers={"Cookie": "session_id=sync_tok", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    resp = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(resp["success"])
+            self.assertEqual(resp["stores"]["epic"], ["Control"])
+            self.assertEqual(web_server._TWITCH_OVERVIEW_CACHE["ts"], 0.0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            web_server.ACTIVE_SESSIONS.clear()
+            web_server.ACTIVE_SESSIONS.update(orig_sessions)
 
 
 if __name__ == "__main__":
