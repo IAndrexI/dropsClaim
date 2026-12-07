@@ -1656,6 +1656,25 @@
       }
     }
 
+    function openStoreAppOrWeb(appUrl, webUrl) {
+      let handled = false;
+      const onBlur = () => { handled = true; };
+      const onVis = () => { if (document.hidden) handled = true; };
+      window.addEventListener("blur", onBlur);
+      document.addEventListener("visibilitychange", onVis);
+      try {
+        window.location.href = appUrl;
+      } catch (e) {}
+      setTimeout(() => {
+        window.removeEventListener("blur", onBlur);
+        document.removeEventListener("visibilitychange", onVis);
+        if (!handled) {
+          showToast("Desktop app not detected — opening in browser...");
+          window.open(webUrl, "_blank", "noopener,noreferrer");
+        }
+      }, 1200);
+    }
+
     function _storeStatusBadge(claimerStatus, hasSession) {
       const st = String((claimerStatus && claimerStatus.status) || "idle").toLowerCase();
       if (st === "needs_2fa") return `<span class="badge badge-ready">Needs 2FA</span>`;
@@ -1689,6 +1708,10 @@
           ? `<button class="btn btn-sm" onclick="toggleClaimItem('epic', '${escapeJsAttr(game.title)}', false)">Unmark</button>`
           : `<button class="btn btn-sm btn-success" onclick="toggleClaimItem('epic', '${escapeJsAttr(game.title)}', true)">Mark Claimed</button>`;
         const storeLink = game.store_url || "https://store.epicgames.com/free-games";
+        const slugMatch = String(storeLink).match(/\/p\/([^/?#]+)/);
+        const epicAppUrl = slugMatch
+          ? `com.epicgames.launcher://store/p/${slugMatch[1]}`
+          : "com.epicgames.launcher://store/free-games";
         return `
           <div class="card">
             <div class="card-top">
@@ -1698,7 +1721,8 @@
             <div class="item-title">${escapeHtml(game.title)}</div>
             <div class="item-sub">Ends: ${new Date(game.end).toLocaleDateString()}</div>
             <div class="card-actions">
-              <a href="${escapeHtml(storeLink)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">Open Store</a>
+              <button class="btn btn-sm btn-primary" title="Opens Epic Games Launcher if installed, otherwise opens web store" onclick="openStoreAppOrWeb('${escapeJsAttr(epicAppUrl)}', '${escapeJsAttr(storeLink)}')">Open Store</button>
+              <a href="${escapeHtml(storeLink)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Web &#8599;</a>
               ${actionBtn}
             </div>
           </div>
@@ -1762,7 +1786,8 @@
           <div class="item-sub">${escapeHtml(amzStatus.message || "")}</div>
           ${_render2faPrompt("amazon", amzStatus)}
           <div class="form-row-actions">
-            <a href="https://gaming.amazon.com/home" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">Open Prime Gaming</a>
+            <button class="btn btn-sm btn-primary" title="Opens Amazon Games app if installed, otherwise opens Prime Gaming in browser" onclick="openStoreAppOrWeb('amazon-games://', 'https://gaming.amazon.com/home')">Open Prime Gaming</button>
+            <a href="https://gaming.amazon.com/home" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Web &#8599;</a>
             <button class="btn btn-sm" onclick="triggerGamesCheck('prime')">Check Prime Loot</button>
             <button class="btn btn-sm" onclick="promptAddClaimed('amazon')">+ Mark Claimed</button>
           </div>
@@ -1780,7 +1805,8 @@
           <div class="item-sub">${escapeHtml(gogStatus.message || "")}</div>
           ${_render2faPrompt("gog", gogStatus)}
           <div class="form-row-actions">
-            <a href="https://www.gog.com" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">Open GOG</a>
+            <button class="btn btn-sm btn-primary" title="Opens GOG Galaxy if installed, otherwise opens GOG.com in browser" onclick="openStoreAppOrWeb('goggalaxy://openStore', 'https://www.gog.com')">Open GOG</button>
+            <a href="https://www.gog.com" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Web &#8599;</a>
             <button class="btn btn-sm" onclick="triggerGamesCheck('gog')">Check GOG Games</button>
             <button class="btn btn-sm" onclick="promptAddClaimed('gog')">+ Mark Claimed</button>
           </div>

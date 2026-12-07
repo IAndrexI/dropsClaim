@@ -230,6 +230,10 @@ class TestStoreClaimersAndUI(unittest.TestCase):
             "syncClaimsList",
             "btn-sync-claims",
             "/api/claims/sync",
+            "openStoreAppOrWeb",
+            "com.epicgames.launcher://",
+            "amazon-games://",
+            "goggalaxy://",
         ):
             self.assertIn(marker, index_html)
 
